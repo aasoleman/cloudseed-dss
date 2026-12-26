@@ -263,60 +263,160 @@ const Core = (function () {
     return { rmse: rmse(pt, y.slice(i2, N), 0, pt.length), mae, r2, tau: bestTau, acc: (c.tp + c.tn) / pt.length, fpr: c.fp / (c.fp + c.tn || 1), tpr: c.tp / (c.tp + c.fn || 1), conf: c };
   }
 
+  /* ------------------------------------------ pre-decision information set */
+  // A decision for day t may use only what is known at the end of day t-1 (plus the calendar date of t).
+  // Nothing measured on day t, and nothing estimated from the full record (change point, CUSUM), enters here.
+  const PRE_FEATURES = ['Tavg(t-1)', 'Prcp(t-1)', 'Wspd(t-1)', 'sin Wdir(t-1)', 'cos Wdir(t-1)', 'Pres(t-1)', 'Hmd(t-1)', 'Cden(t-1)', 'AOD(t-1)', 'sin doy', 'cos doy', 'Ctrl Prcp(t-1)'];
+  const preVector = (f) => { const ang = 2 * Math.PI * f.wdir / 360, da = 2 * Math.PI * f.doy / 365;
+    return [f.tavg, f.prcp, f.wspd, Math.sin(ang), Math.cos(ang), f.pres, f.hmd, f.cden, f.aod, Math.sin(da), Math.cos(da), f.ctrl]; };
+  function buildPreDataset(D, ti, ci, base) {
+    const st = D.rows[ti], ct = D.rows[ci], N = base.N, i1 = base.i1, nf = PRE_FEATURES.length;
+    const X = new Float64Array(N * nf), A = new Float64Array(N), C = new Float64Array(N), W = new Float64Array(N);
+    const info = [];
+    for (let t = 0; t < N; t++) {
+      const k = Math.max(t - 1, 0), r = st[k];
+      const f = { tavg: r.tavg, prcp: r.prcp, wspd: r.wspd, wdir: r.wdir, pres: r.pres, hmd: r.Hmd, cden: r.Cden, aod: r.aod, doy: D.date[t][2], ctrl: ct[k].prcp };
+      info.push(f);
+      preVector(f).forEach((v, j) => { X[t * nf + j] = v; });
+      A[t] = r.aod; C[t] = r.Cden; W[t] = r.wspd / 20;
+    }
+    const mu = new Float64Array(nf), sd = new Float64Array(nf);
+    for (let j = 0; j < nf; j++) { let s = 0, q = 0; for (let t = 0; t < i1; t++) { const v = X[t * nf + j]; s += v; q += v * v; } mu[j] = s / i1; sd[j] = Math.sqrt(Math.max(q / i1 - mu[j] ** 2, 1e-9)); }
+    for (let t = 0; t < N; t++) for (let j = 0; j < nf; j++) X[t * nf + j] = (X[t * nf + j] - mu[j]) / sd[j];
+    return { N, nf, names: PRE_FEATURES, X, mu, sd, y: base.y, i1: base.i1, i2: base.i2, A, C, W, dtrue: base.dtrue, info, year: D.date.slice(0, N).map(d => d[0]) };
+  }
+
   /* ------------------------------------------------ Bellman Q-learning (PIB-RL) */
-  const RL = { alpha: 1, beta: 0.2, cost: 0.8 };
+  // Reward = (alpha * enhancement - cost) on seeded days, 0 otherwise. A prediction-error penalty that is the
+  // same for both actions cannot change a decision, so the rainfall estimate is part of the STATE instead.
+  const RL = { alpha: 1, cost: 0.8 };
+  const NS = 75;
   function quantEdges(v, k) { const s = Array.from(v).sort((a, b) => a - b), e = []; for (let q = 1; q < k; q++) e.push(s[Math.floor(q * s.length / k)]); return e; }
   const binOf = (v, e) => { let b = 0; while (b < e.length && v > e[b]) b++; return b; };
-  function makeStates(D, ti, ds) {
-    const st = D.rows[ti], tr = st.slice(0, ds.i1);
-    const eh = quantEdges(tr.map(r => r.Hmd), 5), ec = quantEdges(tr.map(r => r.Cden), 5), ew = quantEdges(tr.map(r => r.wspd), 3);
-    const sIdx = new Int16Array(ds.N + 1), cell = Array.from({ length: 75 }, () => ({ h: 0, c: 0, w: 0, n: 0 }));
-    for (let t = 0; t <= ds.N; t++) {
-      const r = st[t], s = (binOf(r.Hmd, eh) * 5 + binOf(r.Cden, ec)) * 3 + binOf(r.wspd, ew); sIdx[t] = s;
-      if (t < ds.i1) { const q = cell[s]; q.h += r.Hmd; q.c += r.Cden; q.w += r.wspd; q.n++; }
+  function makeStates(pre, est) {
+    const tr = pre.info.slice(0, pre.i1);
+    const eh = quantEdges(tr.map(r => r.hmd), 5), ec = quantEdges(tr.map(r => r.cden), 5), ee = quantEdges(est.slice(0, pre.i1), 3);
+    const sIdx = new Int16Array(pre.N), cell = Array.from({ length: NS }, () => ({ h: 0, c: 0, w: 0, n: 0 }));
+    for (let t = 0; t < pre.N; t++) {
+      const r = pre.info[t], s = (binOf(r.hmd, eh) * 5 + binOf(r.cden, ec)) * 3 + binOf(est[t], ee); sIdx[t] = s;
+      if (t < pre.i1) { const q = cell[s]; q.h += r.hmd; q.c += r.cden; q.w += r.wspd; q.n++; }
     }
     cell.forEach(q => { if (q.n) { q.h /= q.n; q.c /= q.n; q.w /= q.n; } });
-    return { eh, ec, ew, sIdx, cell };
+    return { eh, ec, ee, sIdx, cell };
   }
-  const stateOf = (S, H, C, w) => (binOf(H, S.eh) * 5 + binOf(C, S.ec)) * 3 + binOf(w, S.ew);
-  function qlearn(ds, S, Ppred, cfg, physInit) {
-    const r = rng(cfg.seed || 5), gamma = cfg.gamma, Q = new Float64Array(150), n = new Float64Array(150), curve = [];
-    let eBar = 0; for (let t = 0; t < ds.i1; t++) eBar += Math.abs(Ppred[t] - ds.y[t]); eBar /= ds.i1;
-    if (physInit) S.cell.forEach((q, s) => { if (!q.n) return; Q[s * 2] = -RL.beta * eBar; Q[s * 2 + 1] = -RL.beta * eBar + RL.alpha * psiPrior(q.h, q.c, q.w) - RL.cost; n[s * 2] = n[s * 2 + 1] = 4; });
-    const val = () => policyValue(ds, S, Q, ds.i1, ds.i2).value;
+  const stateOf = (S, H, C, est) => (binOf(H, S.eh) * 5 + binOf(C, S.ec)) * 3 + binOf(est, S.ee);
+  const reward = (pre, t, noise = 1) => RL.alpha * pre.dtrue[t] * noise - RL.cost;
+
+  // Unconstrained decision: an action does not affect later states, so this is a contextual bandit (no bootstrapping).
+  function qlearn(pre, S, cfg, physInit) {
+    const r = rng(cfg.seed || 5), Q = new Float64Array(NS * 2), n = new Float64Array(NS * 2), curve = [];
+    if (physInit) S.cell.forEach((q, s) => { if (!q.n) return; Q[s * 2 + 1] = RL.alpha * psiPrior(q.h, q.c, q.w) - RL.cost; n[s * 2] = n[s * 2 + 1] = 4; });
+    const val = () => policyValue(pre, pre.i1, pre.i2, t => Q[S.sIdx[t] * 2 + 1] > Q[S.sIdx[t] * 2] ? 1 : 0).value;
     curve.push(val());
     for (let ep = 0; ep < cfg.rlEpochs; ep++) {
       const eps = Math.max(0.05, 0.3 * 0.75 ** ep);
-      for (let t = 0; t < ds.i1; t++) {
+      for (let t = 1; t < pre.i1; t++) {
         const s = S.sIdx[t], a = r() < eps ? (r() < 0.5 ? 0 : 1) : (Q[s * 2 + 1] > Q[s * 2] ? 1 : 0);
-        const E = Math.abs(Ppred[t] - ds.y[t]);
-        const rew = (a ? RL.alpha * ds.dtrue[t] * (0.6 + 0.8 * r()) - RL.cost : 0) - RL.beta * E;
-        const s2 = S.sIdx[t + 1], tgt = rew + gamma * Math.max(Q[s2 * 2], Q[s2 * 2 + 1]), k = s * 2 + a;
-        n[k]++; Q[k] += Math.max(0.02, 1 / Math.pow(n[k], 0.7)) * (tgt - Q[k]);
+        const rew = a ? reward(pre, t, 0.6 + 0.8 * r()) : 0, k = s * 2 + a;
+        n[k]++; Q[k] += Math.max(0.002, 1 / n[k]) * (rew - Q[k]);
       }
       curve.push(val());
     }
     return { Q, n, curve };
   }
-  function policyValue(ds, S, Q, a, b, fixed) {
+
+  /* --------------------------------- seeding with a yearly flight budget */
+  // With a limited number of flights, seeding today removes a flight from a later day: a sequential problem.
+  function yearDay(pre, t) { let k = t; while (k > 0 && pre.year[k - 1] === pre.year[t]) k--; return t - k; }
+  const paceBin = (left, budget, day) => binOf((left / budget) / Math.max((365 - day) / 365, 1 / 365), [0.5, 1, 1.5]);
+  const firstNewYear = (pre, a, b) => { for (let t = a; t < b; t++) if (t > 0 && pre.year[t] !== pre.year[t - 1]) return t; return a; };
+  function budgetValue(pre, a, b, budget, want) {
+    let left = budget, v = 0, seeds = 0, bad = 0;
+    const a0 = firstNewYear(pre, a, b);
+    for (let t = a0; t < b; t++) {
+      if (t === a0 || pre.year[t] !== pre.year[t - 1]) left = budget;
+      if (left > 0 && want(t, left, yearDay(pre, t))) { const g = reward(pre, t); v += g; seeds++; left--; if (g < 0) bad++; }
+    }
+    return { value: v / (b - a0), seedRate: seeds / (b - a0), falseSeed: seeds ? bad / seeds : 0 };
+  }
+  function budgetOracle(pre, a, b, budget) {
+    const a0 = firstNewYear(pre, a, b), by = {};
+    for (let t = a0; t < b; t++) { const g = reward(pre, t); if (g > 0) (by[pre.year[t]] = by[pre.year[t]] || []).push(g); }
+    return Object.values(by).reduce((s, v) => s + v.sort((x, y) => y - x).slice(0, budget).reduce((p, q) => p + q, 0), 0) / (b - a0);
+  }
+  function qlearnBudget(pre, S, cfg, physInit) {
+    const r = rng((cfg.seed || 5) + 1), budget = cfg.budget, gamma = 0.999, K = NS * 4;
+    const Q = new Float64Array(K * 2), n = new Float64Array(K * 2);
+    if (physInit) S.cell.forEach((q, s) => { if (!q.n) return; const g = RL.alpha * psiPrior(q.h, q.c, q.w) - RL.cost; for (let p = 0; p < 4; p++) Q[(s * 4 + p) * 2 + 1] = g; });
+    const greedy = Qx => (t, left, day) => { const k = (S.sIdx[t] * 4 + paceBin(left, budget, day)) * 2; return Qx[k + 1] > Qx[k]; };
+    const day = Array.from({ length: pre.i1 }, (_, t) => yearDay(pre, t));
+    let best = { v: -Infinity, Q: Q.slice() };
+    for (let ep = 0; ep < cfg.rlEpochs * 2; ep++) {
+      const eps = Math.max(0.05, 0.3 * 0.85 ** ep);
+      let left = budget;
+      for (let t = 1; t < pre.i1 - 1; t++) {
+        if (pre.year[t] !== pre.year[t - 1]) left = budget;
+        const s = (S.sIdx[t] * 4 + paceBin(left, budget, day[t])) * 2;
+        let a = 0;
+        if (left > 0) a = r() < eps ? (r() < 0.5 ? 0 : 1) : (Q[s + 1] > Q[s] ? 1 : 0);
+        const rew = a ? reward(pre, t, 0.6 + 0.8 * r()) : 0, left2 = left - a;
+        let next = 0;
+        if (pre.year[t + 1] === pre.year[t]) { const s2 = (S.sIdx[t + 1] * 4 + paceBin(left2, budget, day[t + 1])) * 2; next = left2 > 0 ? Math.max(Q[s2], Q[s2 + 1]) : 0; }
+        if (left > 0) { const k = s + a; n[k]++; Q[k] += Math.max(0.01, 1 / Math.pow(n[k], 0.7)) * (rew + gamma * next - Q[k]); }
+        left = left2;
+      }
+      const v = budgetValue(pre, pre.i1, pre.i2, budget, greedy(Q)).value;   // keep the best model on validation
+      if (v > best.v) best = { v, Q: Q.slice() };
+    }
+    return { Q: best.Q, want: greedy(best.Q) };
+  }
+
+  function policyValue(pre, a, b, act) {
     let v = 0, seeds = 0, bad = 0, orc = 0;
     for (let t = a; t < b; t++) {
-      const s = S.sIdx[t], act = fixed ? fixed(t) : (Q[s * 2 + 1] > Q[s * 2] ? 1 : 0), g = RL.alpha * ds.dtrue[t] - RL.cost;
-      if (act) { v += g; seeds++; if (g < 0) bad++; } orc += Math.max(0, g);
+      const g = reward(pre, t);
+      if (act(t)) { v += g; seeds++; if (g < 0) bad++; } orc += Math.max(0, g);
     }
     const n = b - a; return { value: v / n, seedRate: seeds / n, falseSeed: seeds ? bad / seeds : 0, oracle: orc / n };
   }
-  function comparePolicies(ds, S, D, ti, Qcold, Qphys) {
-    const a = ds.i2, b = ds.N, st = D.rows[ti], out = [];
-    const add = (name, res) => out.push({ name, ...res });
-    add('Never seed', policyValue(ds, S, null, a, b, () => 0));
-    add('Always seed', policyValue(ds, S, null, a, b, () => 1));
-    add('Rule of thumb (Cden>0.6, Hmd>60)', policyValue(ds, S, null, a, b, t => (st[t].Cden > 0.6 && st[t].Hmd > 60) ? 1 : 0));
-    add('Q-learning (no physics)', policyValue(ds, S, Qcold, a, b));
-    add('PIB-RL (physics + Bellman)', policyValue(ds, S, Qphys, a, b));
+  // thresholds of the humidity/cloud rule chosen on the validation period, so the rule is tuned as fairly as the agents
+  function tuneRule(score, info) {
+    let best = { v: -Infinity, c: 0.6, h: 60 };
+    for (let c = 0.3; c <= 0.851; c += 0.05) for (let h = 30; h <= 85; h += 5) {
+      const v = score(t => info[t].cden > c && info[t].hmd > h);
+      if (v > best.v) best = { v, c: +c.toFixed(2), h };
+    }
+    return best;
+  }
+  function comparePolicies(pre, S, D, ti, cold, phys) {
+    const a = pre.i2, b = pre.N, st = D.rows[ti], info = pre.info, out = [];
+    const add = (name, act) => out.push({ name, ...policyValue(pre, a, b, act) });
+    const rule = t => info[t].cden > 0.6 && info[t].hmd > 60;
+    const tuned = tuneRule(w => policyValue(pre, pre.i1, pre.i2, w).value, info);
+    const greedy = M => t => M.Q[S.sIdx[t] * 2 + 1] > M.Q[S.sIdx[t] * 2];
+    add('Never seed', () => false);
+    add('Always seed', () => true);
+    add('Rule of thumb (Cden>0.6, Hmd>60)', rule);
+    add('Tuned rule (thresholds from validation)', t => info[t].cden > tuned.c && info[t].hmd > tuned.h);
+    add('Q-learning (no physics)', greedy(cold));
+    add('PIB-RL (physics + Bellman)', greedy(phys));
     const orc = out[0].oracle; out.forEach(o => { o.pctOracle = orc > 0 ? 100 * o.value / orc : 0; });
     out.push({ name: 'Oracle (upper bound)', value: orc, seedRate: NaN, falseSeed: 0, oracle: orc, pctOracle: 100 });
-    return out;
+    // reference only: the same rule reading same-day values, which are not available when the decision is made
+    const sameDay = policyValue(pre, a, b, t => st[t].Cden > 0.6 && st[t].Hmd > 60);
+    return { rows: out, tuned, sameDayRule: { ...sameDay, pctOracle: orc > 0 ? 100 * sameDay.value / orc : 0 } };
+  }
+  function compareBudget(pre, S, cfg, cold, phys) {
+    const a = pre.i2, b = pre.N, info = pre.info, B = cfg.budget, out = [];
+    const add = (name, want) => out.push({ name, ...budgetValue(pre, a, b, B, want) });
+    const tuned = tuneRule(w => budgetValue(pre, pre.i1, pre.i2, B, w).value, info);
+    add('Rule of thumb, until flights run out', t => info[t].cden > 0.6 && info[t].hmd > 60);
+    add('Tuned rule (thresholds from validation)', t => info[t].cden > tuned.c && info[t].hmd > tuned.h);
+    add('Sequential Q-learning (no physics)', cold.want);
+    add('Sequential PIB-RL (physics)', phys.want);
+    const orc = budgetOracle(pre, a, b, B); out.forEach(o => { o.pctOracle = orc > 0 ? 100 * o.value / orc : 0; });
+    out.push({ name: 'Oracle with the same budget', value: orc, seedRate: NaN, falseSeed: 0, pctOracle: 100 });
+    return { rows: out, tuned, budget: B };
   }
 
   /* ----------------------------------------------------------- full pipeline */
@@ -332,13 +432,22 @@ const Core = (function () {
     const mPI = evalPred(pv, pt, ds.y, ds.i1, ds.i2, ds.N); mPI.ms = tPred;
     log('Training GBDT-lite baseline'); const G = trainGBDT(ds); const tg = performance.now();
     const gv = G.predict(ds.i1, ds.i2), gt = G.predict(ds.i2, ds.N); const mG = evalPred(gv, gt, ds.y, ds.i1, ds.i2, ds.N); mG.ms = performance.now() - tg;
-    log('Bellman Q-learning (cold start vs physics prior)'); const S = makeStates(D, ti, ds);
-    const cold = qlearn(ds, S, pa, cfg, false), phys = qlearn(ds, S, pa, cfg, true);
-    const pol = comparePolicies(ds, S, D, ti, cold.Q, phys.Q);
-    return { T, ds, phi, M, mPI, mG, G, S, cold, phys, pol, pt: Array.from(pt), gt: Array.from(gt), yt: Array.from(ds.y.slice(ds.i2, ds.N)), ms: Date.now() - t0 };
+    log('Pre-decision rainfall estimate (information up to day t-1 only)');
+    const pre = buildPreDataset(D, ti, ci, ds), prePhi = fitPhi(pre);
+    const preM = await trainMLP(pre, cfg, prePhi);
+    const est = Array.from(predictRange(preM, pre, 0, pre.N));
+    const preMetrics = evalPred(est.slice(pre.i1, pre.i2), est.slice(pre.i2), pre.y, pre.i1, pre.i2, pre.N);
+    log('Bellman Q-learning (cold start vs physics prior)'); const S = makeStates(pre, est);
+    const cold = qlearn(pre, S, cfg, false), phys = qlearn(pre, S, cfg, true);
+    const policies = comparePolicies(pre, S, D, ti, cold, phys);
+    const bcfg = Object.assign({}, cfg, { budget: cfg.budget || 30 });
+    log('Sequential decisions with a yearly flight budget');
+    const bud = compareBudget(pre, S, bcfg, qlearnBudget(pre, S, bcfg, false), qlearnBudget(pre, S, bcfg, true));
+    return { T, ds, phi, M, mPI, mG, G, pre, preM, preMetrics, est, S, cold, phys, pol: policies.rows, tuned: policies.tuned, sameDayRule: policies.sameDayRule, bud,
+      pt: Array.from(pt), gt: Array.from(gt), yt: Array.from(ds.y.slice(ds.i2, ds.N)), ms: Date.now() - t0 };
   }
 
-  return { STATIONS, genData, parseCSV, derive, tcr, mannKendall, buildDataset, fitPhi, phiF, trainMLP, predictRange, mlpPredict, trainGBDT, evalPred, makeStates, stateOf, qlearn,
-    policyValue, comparePolicies, runPipeline, monthly, psiPrior, deltaTrue, RL, BASE, ENG, sigm, clip, mean };
+  return { STATIONS, genData, parseCSV, derive, tcr, mannKendall, buildDataset, fitPhi, phiF, trainMLP, predictRange, mlpPredict, trainGBDT, evalPred, makeStates, stateOf, qlearn, qlearnBudget,
+    buildPreDataset, preVector, PRE_FEATURES, policyValue, budgetValue, budgetOracle, comparePolicies, runPipeline, monthly, psiPrior, deltaTrue, RL, BASE, ENG, sigm, clip, mean };
 })();
 if (typeof module !== 'undefined') module.exports = Core;

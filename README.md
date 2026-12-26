@@ -12,8 +12,8 @@
 
 ## 1. Quick start / التشغيل السريع
 
-Requirements: any modern browser; internet access (Chart.js is loaded from cdnjs). No installation.
-المتطلبات: متصفح حديث واتصال بالإنترنت (مكتبة Chart.js تُحمَّل من cdnjs). لا حاجة لتثبيت أي شيء.
+Requirements: any modern browser; Chart.js is bundled, so no internet access or installation is needed.
+المتطلبات: متصفح حديث فقط؛ مكتبة Chart.js مرفقة، ولا حاجة لإنترنت أو تثبيت.
 
 **Option A — open the file / الخيار أ:** double-click `index.html`.
 
@@ -36,6 +36,8 @@ Use the **العربية / English** button for the interface language and **Pri
 | `index.html` | Interface and styles / الواجهة والتنسيق |
 | `core.js` | Numerical core, no DOM (testable in Node) / النواة الحسابية |
 | `app.js` | UI, charts, bilingual text / الواجهة والرسوم والنصوص |
+| `evaluate.js` | Repeated evaluation and leakage check (`node evaluate.js 10`) / التقييم المتكرر |
+| `evaluation.json`, `evaluation.js` | Its results / نتائجه |
 | `README.md` | This file / هذا الملف |
 | `REPORT.md` | Prototype documentation report / تقرير التوثيق |
 
@@ -47,8 +49,8 @@ Use the **العربية / English** button for the interface language and **Pri
 2. **Feature engineering** — Target-Control Regression on monthly precipitation, CUSUM change point, Mann-Kendall trend test on the residuals; derived humidity (Magnus formula) and cloud density (sunshine and pressure deficit, train-only statistics).
 3. **Physics pre-training** — fit φ(A,C,W) = α·A^β·C^γ·exp(δ·W) (Koren-Feingold style) on the training period.
 4. **Physics-informed network** — one-hidden-layer network (16 tanh units, Adam), loss = MSE + λ·mean(P_pred − φ)².
-5. **Bellman fine-tuning** — tabular Q-learning, state = (humidity, cloud-density, wind) bins, actions Seed/NoSeed, reward R = α·ΔP − β·E − cost; Q initialised from a physics prior, compared with a cold start.
-6. **Evaluation** — chronological 70/15/15 split; baseline = GBDT-lite (depth-1 boosting); policies compared against never/always/rule-of-thumb/oracle.
+5. **Bellman fine-tuning** — tabular Q-learning on information available before the day: state = (previous-day humidity, previous-day cloud density, pre-decision rainfall estimate), actions Seed/NoSeed, reward R = ΔP − cost when seeding; optional yearly flight budget; Q initialised from a physics prior, compared with a cold start.
+6. **Evaluation** — chronological 70/15/15 split; baseline = GBDT-lite (depth-1 boosting); policies compared on equal information against never/always/rule-of-thumb/tuned rule/oracle over ten synthetic records.
 7. **Decision support** — what-if sliders → recommendation, expected enhancement, confidence.
 
 ## 4. CSV upload (beta) / رفع CSV (تجريبي)
@@ -57,7 +59,7 @@ Header row required; columns (case-insensitive): `station, date, tavg, tmin, tma
 
 ## 5. Known limitations / القيود المعروفة
 
-See `REPORT.md` §8. In short: synthetic data and simulated seeding labels; aerosol is a proxy; daily rain is hard to predict (low R² for all models); policy gains over a simple rule are small; discretised Q-learning (not the continuous Bellman network of the paper).
+See `REPORT.md` §8. In short: synthetic data and simulated seeding labels; aerosol is a proxy; daily surface data say little about the next day; **the learned agent shows no advantage over a simple rule, and does worse under a flight budget**; discretised Q-learning (not the continuous Bellman network of the paper).
 
 ## 6. Acknowledgement / الشكر
 

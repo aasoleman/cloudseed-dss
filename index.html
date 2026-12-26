@@ -85,13 +85,13 @@ footer{max-width:1180px;margin:0 auto;padding:16px 16px 30px;font-size:12px;colo
       <div><b>2 · Features</b><span data-i="f2">Target-Control Regression, CUSUM, Mann-Kendall change point</span></div>
       <div><b>3 · Physics</b><span data-i="f3">Koren-Feingold aerosol–cloud–precipitation prior φ(A,C,W)</span></div>
       <div><b>4 · Bellman RL</b><span data-i="f4">Q-learning Seed / NoSeed, physics-initialised</span></div>
-      <div><b>5 · Decision</b><span data-i="f5">What-if console with recommendation and confidence</span></div>
+      <div><b>5 · Decision</b><span data-i="f5">Pre-flight console with recommendation and confidence</span></div>
     </div></div>
   <div class="grid g2">
     <div class="card"><h2 data-i="h_obj">Objectives</h2><ul>
       <li data-i="o1">Quantify seeding-related shifts in precipitation using target/control regression and non-parametric change-point tests.</li>
       <li data-i="o2">Embed aerosol–cloud–precipitation physics in learning (soft physics loss + physics-initialised Bellman agent).</li>
-      <li data-i="o3">Compare against a data-only GBDT baseline and rule-of-thumb seeding policies with transparent metrics.</li>
+      <li data-i="o3">Compare against a data-only GBDT baseline and rule-based seeding policies, using only information available before each decision.</li>
       <li data-i="o4">Provide an interactive what-if tool for operational planners.</li></ul></div>
     <div class="card"><h2 data-i="h_nat">National priority</h2>
       <p data-i="p_nat">Water security is a national priority (Saudi Vision 2030 and the National Water Strategy 2030). Rain enhancement is an active programme in the region; evidence-based evaluation and timing reduce wasted operations and strengthen the scientific case for seeding.</p>
@@ -112,7 +112,7 @@ footer{max-width:1180px;margin:0 auto;padding:16px 16px 30px;font-size:12px;colo
       <div class="row"><div><label data-i="l_t">Target (seeded) station</label><select id="sel-t"></select></div>
       <div><label data-i="l_c">Control (unseeded) station</label><select id="sel-c"></select></div>
       <div><label><span data-i="l_lam">Physics weight λ:</span> <b id="v-lam">0.30</b></label><input type="range" id="c-lam" min="0" max="1" step="0.05" value="0.3"></div>
-      <div><label><span data-i="l_gam">Discount γ:</span> <b id="v-gam">0.90</b></label><input type="range" id="c-gam" min="0.5" max="0.99" step="0.01" value="0.9"></div>
+      <div><label data-i="l_bud">Seeding flights per year (budget)</label><input type="number" id="c-bud" value="30" min="5" max="150"></div>
       <div><label data-i="l_ep">Network epochs</label><input type="number" id="c-ep" value="25" min="5" max="80"></div>
       <div><label data-i="l_rl">Q-learning epochs</label><input type="number" id="c-rl" value="15" min="3" max="40"></div></div>
       <div class="chk"><input type="checkbox" id="c-eng" checked><span data-i="l_eng">Use engineered features (target-control residual, regime flag, CUSUM)</span></div>
@@ -128,7 +128,7 @@ footer{max-width:1180px;margin:0 auto;padding:16px 16px 30px;font-size:12px;colo
 
 <section id="s-dss">
   <div class="card"><h2 data-i="h_dss">What-if decision console</h2>
-    <div class="info" data-i="dsshelp">Set the current atmospheric state. The trained physics-informed network estimates rainfall; the Bellman agent compares Seed vs NoSeed. Confidence depends on how often similar states were seen in training.</div>
+    <div class="info" data-i="dsshelp">Enter <b>yesterday’s</b> conditions, the information available before a flight. A network first estimates today’s rainfall from them; the agent then compares Seed vs NoSeed for that state. Confidence depends on how often similar states were seen in training.</div>
     <div class="grid g2"><div id="dss-in" class="row"></div><div id="dss-out"></div></div></div>
 </section>
 
@@ -144,6 +144,7 @@ footer{max-width:1180px;margin:0 auto;padding:16px 16px 30px;font-size:12px;colo
   <p data-i="disc">Research prototype · synthetic data unless a CSV is uploaded · not for operational use.</p>
 </footer>
 <div id="ov"><div class="box"><b id="ov-t">Running…</b><div class="bar"><i id="ov-b"></i></div><div id="log"></div></div></div>
+<script src="evaluation.js"></script>
 <script src="core.js"></script>
 <script src="app.js"></script>
 </body>
